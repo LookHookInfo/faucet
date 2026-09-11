@@ -2,12 +2,13 @@
 pragma solidity ^0.8.34;
 
 /**
- * @title HashFaucetV4 - Autonomous faucet with Galxe verification
+ * @title HashFaucetV5 - Autonomous faucet with Galxe verification
  * @dev Default reward: 20 HASH. Owner can change via setRewardAmount.
  * @dev Verification via EIP-712 signatures from a trusted verifier (frontend)
  * @dev Cost for users: L2 gas only
+ * @dev V5 fix: users can re-claim access after expiry (7 days elapsed)
  */
-contract HashFaucetV4 {
+contract HashFaucetV5 {
 
     // ============ TYPES ============
     struct Attestation {
@@ -62,11 +63,8 @@ contract HashFaucetV4 {
     // ============ CONSTRUCTOR ============
     constructor() {
         owner = msg.sender;
-        // HASH token hardcoded (Base)
         hashToken = IERC20(0xA9B631ABcc4fd0bc766d7C0C8fCbf866e2bB0445);
-        // Verifier hardcoded (Base)
         verifier = 0x1d0055e0e829aa6c8f4f5Da92cd449305B68dA73;
-        // Default reward: 20 HASH (owner can change)
         rewardAmount = 20 * 10**18;
     }
 
@@ -80,7 +78,10 @@ contract HashFaucetV4 {
     function claimAccess(Attestation calldata attestation, bytes calldata signature) external {
         require(attestation.user == msg.sender, "Attestation not for you");
         require(block.timestamp < attestation.expiry, "Attestation expired");
-        require(!hasAccess[msg.sender], "Already have access");
+        require(
+            block.timestamp >= accessExpiry[msg.sender],
+            "Already have active access"
+        );
 
         bytes32 digest = _hashTypedData(attestation);
         require(!usedAttestations[digest], "Attestation already used");
@@ -94,7 +95,7 @@ contract HashFaucetV4 {
     }
 
     /**
-     * @dev Claim tokens (requires access)
+     * @dev Claim tokens (requires active access)
      */
     function claim() external onlyWithAccess {
         require(
@@ -113,7 +114,7 @@ contract HashFaucetV4 {
     }
 
     /**
-     * @dev Check if a user can claim
+     * @dev Check if a user can claim now
      */
     function canClaim(address user) external view returns (bool) {
         return hasAccess[user] &&
@@ -138,9 +139,6 @@ contract HashFaucetV4 {
         verifier = newVerifier;
     }
 
-    /**
-     * @dev Owner can change the reward amount (higher or lower)
-     */
     function setRewardAmount(uint256 newAmount) external onlyOwner {
         require(newAmount > 0, "Reward must be > 0");
         uint256 oldAmount = rewardAmount;
@@ -173,7 +171,7 @@ contract HashFaucetV4 {
         uint256 expiry,
         uint256 timeLeft
     ) {
-        hasAccessStatus = hasAccess[user];
+        hasAccessStatus = hasAccess[user] && block.timestamp < accessExpiry[user];
         expiry = accessExpiry[user];
         if (block.timestamp >= expiry) {
             timeLeft = 0;
@@ -206,7 +204,7 @@ contract HashFaucetV4 {
         return keccak256(
             abi.encode(
                 DOMAIN_TYPEHASH,
-                keccak256("HashFaucetV4"),
+                keccak256("HashFaucetV5"),
                 keccak256("1"),
                 block.chainid,
                 address(this)

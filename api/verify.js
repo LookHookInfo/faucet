@@ -117,7 +117,7 @@ function signAttestation(userAddress, nonce, verifyingContract, chainId) {
 
   const attestation = { user: userAddress, nonce, expiry };
   const domain = {
-    name: "HashFaucetV4",
+    name: "HashFaucetV5",
     version: "1",
     chainId,
     verifyingContract,

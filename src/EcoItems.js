@@ -63,15 +63,15 @@ export const ECO_ITEMS = [
     logo: "/Stake HASH.webp",
   },
   {
-    name: "Hash Faucet",
-    desc: "Community Claim.",
-    url: "https://faucet.lookhook.info",
-    logo: "/faucet.jpg",
+    name: "Road Map",
+    desc: "On-chain ecosystem.",
+    url: "https://road.lookhook.info",
+    logo: "/road.png",
   },
   {
     name: "Bridge",
     desc: "Hashcoin Bridge.",
     url: "https://bridge.lookhook.info/",
-    logo: "/mininghash.webp",
+    logo: "/Bridge.png",
   },
 ];

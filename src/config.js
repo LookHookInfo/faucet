@@ -13,7 +13,7 @@ export const walletConnectProjectId =
 
 // ===== FAUCET SETTINGS =====
 export const CONTRACT_ADDRESS =
-  "0x68B3F95f2ebF0D69F224fc80b1839de02Fabc757";
+  "0x228258193cD28D6Db0ceC4D401D0e19de4F357E4";
 
 // On Vercel the backend is a serverless function in the same project (/api/verify).
 // When running locally with `npm run dev`, Vite proxies /api to http://localhost:3001.
