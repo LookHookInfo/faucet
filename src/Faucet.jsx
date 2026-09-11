@@ -11,6 +11,8 @@ import {
   GALXE_QUEST_URL,
   CHAIN_ID,
   CONTRACT_ABI,
+  MULTICALL3_ADDRESS,
+  MULTICALL3_ABI,
 } from "./config";
 import EcoGrid from "./EcoGrid";
 import { useToast } from "./Toast";
@@ -114,10 +116,10 @@ function getWindowProvider() {
 
 export default function Faucet({ client: clientProp }) {
   const account = useActiveAccount();
-  const [status, setStatus] = useState(null);
-  const [balance, setBalance] = useState("—");
-  const [reward, setReward] = useState("—");
-  const [nextClaim, setNextClaim] = useState("—");
+  const [status, setStatus] = useState(null); // { hasAccess, expiryTs, claimableAtTs }
+  const [balance, setBalance] = useState(null); // HASH amount
+  const [reward, setReward] = useState(null); // HASH amount
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [loading, setLoading] = useState(false);
   const [tweetLoading, setTweetLoading] = useState(false);
   const [generatedTweet, setGeneratedTweet] = useState("");
@@ -132,6 +134,22 @@ export default function Faucet({ client: clientProp }) {
   const toast = useToast();
 
   const walletAddress = account?.address;
+
+  // Derived UI state — computed from on-chain timestamps + local clock (no RPC).
+  const timeLeft = status?.hasAccess
+    ? Math.max(0, (status?.expiryTs || 0) - now)
+    : 0;
+  const timeUntilClaim = status
+    ? Math.max(0, (status?.claimableAtTs || 0) - now)
+    : 0;
+  const accessActive = Boolean(status?.hasAccess && timeLeft > 0);
+  const canClaimNow = Boolean(accessActive && timeUntilClaim === 0);
+
+  // Local clock for live countdowns — pure client-side, zero RPC.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => clearInterval(t);
+  }, []);
 
   // Cooldown: refresh remaining time every second while > 0.
   useEffect(() => {
@@ -179,53 +197,56 @@ export default function Faucet({ client: clientProp }) {
   const refreshStatus = useCallback(async () => {
     if (!walletAddress) {
       setStatus(null);
+      setBalance(null);
+      setReward(null);
       return;
     }
     try {
       const provider = new ethers.JsonRpcProvider("https://mainnet.base.org");
-      const contract = new ethers.Contract(
-        CONTRACT_ADDRESS,
-        CONTRACT_ABI,
-        provider
-      );
-      const [hasAccess, expiry, timeLeft] = await contract.getAccessStatus(
-        walletAddress
-      );
-      const canClaimNow = await contract.canClaim(walletAddress);
-      const bal = await contract.getFaucetBalance();
-      const rew = await contract.rewardAmount();
+      const mcIface = new ethers.Interface(MULTICALL3_ABI);
+      const faucetIface = new ethers.Interface(CONTRACT_ABI);
 
+      // All view reads batched into a single eth_call (Multicall3).
+      const calls = [
+        { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("getAccessStatus", [walletAddress]) },
+        { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("getTimeUntilNextClaim", [walletAddress]) },
+        { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("getFaucetBalance", []) },
+        { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("rewardAmount", []) },
+      ];
+      const data = mcIface.encodeFunctionData("tryAggregate", [true, calls]);
+      const hex = await provider.call({ to: MULTICALL3_ADDRESS, data });
+      const [results] = mcIface.decodeFunctionResult("tryAggregate", hex);
+
+      const [hasAccess, expiry] = faucetIface.decodeFunctionResult(
+        "getAccessStatus",
+        results[0].returnData
+      );
+      const tUntil = faucetIface.decodeFunctionResult(
+        "getTimeUntilNextClaim",
+        results[1].returnData
+      )[0];
+      const bal = faucetIface.decodeFunctionResult(
+        "getFaucetBalance",
+        results[2].returnData
+      )[0];
+      const rew = faucetIface.decodeFunctionResult(
+        "rewardAmount",
+        results[3].returnData
+      )[0];
+
+      const nowS = Math.floor(Date.now() / 1000);
       setStatus({
-        hasAccess,
-        expiry: Number(expiry),
-        timeLeft: Number(timeLeft),
-        canClaimNow: Boolean(canClaimNow),
+        hasAccess: Boolean(hasAccess),
+        expiryTs: Number(expiry),
+        claimableAtTs: nowS + Number(tUntil),
       });
-      setBalance((Number(BigInt(bal.toString())) / 1e18).toFixed(2) + " HASH");
-      setReward((Number(BigInt(rew.toString())) / 1e18).toFixed(2) + " HASH");
-
-      if (canClaimNow) {
-        setNextClaim("Ready to claim!");
-      } else {
-        const t = await contract.getTimeUntilNextClaim(walletAddress);
-        setNextClaim(formatTime(Number(t)));
-      }
+      setBalance(Math.round((Number(bal) / 1e18) * 100) / 100);
+      setReward(Math.round((Number(rew) / 1e18) * 100) / 100);
+      setNow(nowS);
     } catch (e) {
       console.error("refreshStatus", e);
     }
   }, [walletAddress]);
-
-  // Countdown timer
-  useEffect(() => {
-    if (!status?.hasAccess) return;
-    const t = setInterval(() => {
-      setStatus(s => ({
-        ...s,
-        timeLeft: Math.max(0, (s?.timeLeft || 0) - 1),
-      }));
-    }, 1000);
-    return () => clearInterval(t);
-  }, [status?.hasAccess]);
 
   // Refresh status on wallet change
   useEffect(() => {
@@ -256,10 +277,14 @@ export default function Faucet({ client: clientProp }) {
     return `${h}h ${m}m ${s}s`;
   }
 
+  function formatAmount(n) {
+    if (n == null || !Number.isFinite(n)) return "—";
+    return n.toFixed(2) + " HASH";
+  }
+
   function parseReward(r) {
-    if (!r || r === "—") return "";
-    const n = parseFloat(r);
-    return Number.isFinite(n) ? `${n} HASH` : r;
+    if (r == null) return "";
+    return formatAmount(r);
   }
 
   async function claimAccess() {
@@ -267,14 +292,6 @@ export default function Faucet({ client: clientProp }) {
     setLoading(true);
     try {
       const signer = await getSigner();
-
-      // Get user nonce
-      const contractRead = new ethers.Contract(
-        CONTRACT_ADDRESS,
-        CONTRACT_ABI,
-        signer.provider
-      );
-      const nonce = Number(await contractRead.userNonce(walletAddress));
 
       const base = VERIFIER_SERVER.replace(/\/+$/, "");
       // When VERIFIER_SERVER is empty, the backend lives at /api/verify
@@ -285,7 +302,7 @@ export default function Faucet({ client: clientProp }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userAddress: walletAddress,
-          nonce,
+          nonce: 0,
           verifyingContract: CONTRACT_ADDRESS,
           chainId: CHAIN_ID,
         }),
@@ -307,8 +324,16 @@ export default function Faucet({ client: clientProp }) {
       const tx = await contract.claimAccess(data.attestation, data.signature);
       await tx.wait();
 
+      // Optimistic update — UI reflects the new state instantly (no RPC read).
+      const nowS = Math.floor(Date.now() / 1000);
+      setStatus({
+        hasAccess: true,
+        expiryTs: nowS + 7 * 24 * 3600,
+        claimableAtTs: nowS,
+      });
+      setNow(nowS);
+
       toast("Access granted! 7 days active.", "success");
-      refreshStatus();
     } catch (e) {
       toast(e.reason || e.message || "Something went wrong", "error");
     } finally {
@@ -328,8 +353,24 @@ export default function Faucet({ client: clientProp }) {
       );
       const tx = await contract.claim();
       await tx.wait();
+
+      // Optimistic update: 24h cooldown starts now, faucet balance drops.
+      const nowS = Math.floor(Date.now() / 1000);
+      setStatus(s =>
+        s
+          ? { ...s, claimableAtTs: nowS + 24 * 3600 }
+          : {
+              hasAccess: true,
+              expiryTs: nowS + 7 * 24 * 3600,
+              claimableAtTs: nowS + 24 * 3600,
+            }
+      );
+      setBalance(b =>
+        b == null ? b : Math.max(0, Math.round((b - (reward ?? 0)) * 100) / 100)
+      );
+      setNow(nowS);
+
       toast("Tokens claimed!", "success");
-      refreshStatus();
     } catch (e) {
       toast(e.reason || e.message || "Something went wrong", "error");
     } finally {
@@ -599,14 +640,14 @@ export default function Faucet({ client: clientProp }) {
           <div className="info-card">
             <div className="row">
               <span>Status</span>
-              <b className={status?.hasAccess ? "status-on" : "status-off"}>
-                {status?.hasAccess ? "Active" : "Inactive"}
-                {status?.hasAccess && status?.timeLeft > 0 && (
-                  <span className="timer">{formatTime(status.timeLeft)}</span>
+              <b className={accessActive ? "status-on" : "status-off"}>
+                {accessActive ? "Active" : "Inactive"}
+                {accessActive && timeLeft > 0 && (
+                  <span className="timer">{formatTime(timeLeft)}</span>
                 )}
               </b>
             </div>
-            <Row label="Faucet balance" value={balance} />
+            <Row label="Faucet balance" value={formatAmount(balance)} />
             <div className="row contract-row">
               <span>Contract</span>
               <div className="contract-copy">
@@ -625,7 +666,7 @@ export default function Faucet({ client: clientProp }) {
             </div>
           </div>
 
-          {!status?.hasAccess && (
+          {!accessActive && (
             <div className="steps">
               <h3>Get 7 days of faucet access</h3>
               <ol>
@@ -686,7 +727,7 @@ export default function Faucet({ client: clientProp }) {
 
           {walletAddress && (
             <div className="actions">
-              {!status?.hasAccess ? (
+              {!accessActive ? (
                 <>
                   <a
                     className="btn link"
@@ -710,13 +751,13 @@ export default function Faucet({ client: clientProp }) {
                 <button
                   className="btn primary"
                   onClick={claimTokens}
-                  disabled={loading || !status?.canClaimNow}
+                  disabled={loading || !canClaimNow}
                 >
                   {loading
                     ? "Processing..."
-                    : status?.canClaimNow
+                    : canClaimNow
                     ? `Claim ${parseReward(reward)}`
-                    : `Claim ${parseReward(reward)} in ${nextClaim}`}
+                    : `Claim ${parseReward(reward)} in ${formatTime(timeUntilClaim)}`}
                 </button>
               )}
             </div>

@@ -33,6 +33,15 @@ export const CONTRACT_ABI = [
   "function getTimeUntilNextClaim(address user) view returns (uint256)",
   "function getFaucetBalance() view returns (uint256)",
   "function rewardAmount() view returns (uint256)",
-  "function userNonce(address) view returns (uint256)",
   "function claim() external"
+];
+
+// ===== MULTICALL3 =====
+// Batches all off-chain view reads into ONE RPC call (saves RPC quota).
+// Same address on every EVM chain incl. Base mainnet (8453).
+export const MULTICALL3_ADDRESS =
+  "0xcA11bde05977b3631167028862bE2a173976CA11";
+
+export const MULTICALL3_ABI = [
+  "function tryAggregate(bool requireSuccess, tuple(address target, bytes callData)[] calls) returns (tuple(bool success, bytes returnData)[])"
 ];
