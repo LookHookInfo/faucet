@@ -1,0 +1,120 @@
+ПЛАН / СТАТУС: проверка твита без Galxe и без платного X API
+============================================================
+
+СТАТУС: РЕАЛИЗОВАНО в коде (нужны только ENV и redeploy).
+
+ЦЕЛЬ
+- Дать доступ к крану после твита о проекте.
+- Не зависеть от Galxe и не требовать платный X API balance.
+- Базовая защита от повторов/простых сибил: 1 кошелек = 1 твит = 1 автор X.
+
+КАК ЭТО РАБОТАЕТ ДЛЯ ПОЛЬЗОВАТЕЛЯ
+1) Connect wallet.
+2) Нажать "Generate a tweet" (генерируется твит с адресом кошелька + @HashCoinFarm + #hashcoin + ссылка на faucet).
+3) Опубликовать твит в X (публично).
+4) Вставить ссылку на твит в поле на сайте и нажать "Verify tweet - Get 7 days".
+5) Сервер проверяет твит. Если OK: подписывается attestation, фронт вызывает claimAccess() в контракте.
+6) Пользователь видит сообщение благодарности/рукопожатие и может нажать "Share again" (необязательно).
+7) Дальше клейм токенов по правилам контракта (24ч cooldown, 7 дней доступа).
+
+КАК ЭТО РАБОТАЕТ ТЕХНИЧЕСКИ
+- Frontend: src/Faucet.jsx
+  - генерирует твит через /api/tweet
+  - отправляет { userAddress, tweetUrl, ... } в /api/verify
+  - при успехе вызывает contract.claimAccess(attestation, signature)
+
+- Backend: api/verify.js
+  - принимает ссылку на твит, извлекает tweet_id
+  - запрашивает публичный oEmbed (без ключа X):
+    https://publish.twitter.com/oembed?url=https://x.com/i/status/<id>&omit_script=true&dnt=true
+  - проверяет детерминированно:
+      * твит найден и публичный
+      * в тексте есть адрес кошелька (lowercase)
+      * в тексте есть @HashCoinFarm
+      * в тексте есть #hashcoin
+      * определён автор (handle из oEmbed)
+  - проверяет одноразовость в KV (Upstash Redis):
+      * tweet:<id>      -> нельзя использовать тот же твит повторно
+      * addr:<wallet>   -> один кошелек = одна верификация
+      * author:<handle> -> один X-автор = один кошелек
+  - подписывает EIP-712 Attestation (VERIFIER_PRIVATE_KEY), срок 7 дней
+  - возвращает thankYou (ИИ опционально)
+
+- Backend: api/tweet.js
+  - генерирует твит, обязательно включает адрес кошелька (нужно для проверки)
+  - AI опционален; есть шаблонный fallback
+
+- KV: api/_lib/kv.js
+  - Upstash Redis REST если заданы env
+  - локальный memory-fallback только для dev (на Vercel не персистентен)
+
+ЧТО НУЖНО ДОБАВИТЬ В ENV (ОБЯЗАТЕЛЬНО)
+Куда: Vercel -> Project -> Settings -> Environment Variables.
+(Локально: файл .env.local)
+После добавления env сделать Redeploy.
+
+1) UPSTASH_REDIS_REST_URL
+   Что это: URL REST API вашей Upstash Redis базы.
+   Зачем: хранить одноразовые связки tweet/wallet/author (анти-повтор).
+   Где взять:
+   - открыть https://upstash.com/
+   - Sign Up / Log In
+   - Create Database -> Redis
+   - выбрать Regional, план Free -> Create
+   - открыть созданную базу -> вкладка "REST API"
+   - скопировать UPSTASH_REDIS_REST_URL
+
+2) UPSTASH_REDIS_REST_TOKEN
+   Что это: токен REST API для той же базы.
+   Где взять:
+   - там же: Upstash -> ваша база -> вкладка "REST API"
+   - скопировать UPSTASH_REDIS_REST_TOKEN
+
+УЖЕ ДОЛЖНЫ БЫТЬ (ПРОВЕРИТЬ)
+3) VERIFIER_PRIVATE_KEY
+   Приватный ключ кошелька-verifier (подписывает attestation). СЕКРЕТ, не в git.
+   Где взять: уже сохранён у вас / экспорт из MetaMask или Rabby (Account details -> Export Private Key). Должен совпадать с verifier в контракте.
+
+4) VITE_THIRDWEB_CLIENT_ID
+   Публичный Client ID Thirdweb.
+   Где взять: https://thirdweb.com/dashboard -> Settings / API Keys -> Client ID.
+
+5) VITE_WALLETCONNECT_PROJECT_ID
+   Публичный Project ID WalletConnect.
+   Где взять: https://dashboard.reown.com/ -> Projects -> ваш проект -> Project ID.
+
+ОПЦИОНАЛЬНО
+6) ANYMODEL_API_KEY
+   Ключ для AI-генерации твита и текста благодарности.
+   Где взять: https://anymodel.org/ -> API key.
+   Если не задано: работает шаблонный fallback.
+
+7) ANYMODEL_URL (опц.)      по умолчанию https://anymodel.org/v1/chat/completions
+8) ANYMODEL_MODEL (опц.)    по умолчанию ag/gemini-2.5-flash
+9) CONTRACT_ADDRESS (опц.)  по умолчанию 0x228258193cD28D6Db0ceC4D401D0e19de4F357E4
+10) FAUCET_URL (опц.)       по умолчанию https://faucet.lookhook.info
+
+ВАЖНЫЕ ОГРАНИЧЕНИЯ
+- Платный X API не используется. Проверка через публичный oEmbed.
+- oEmbed НЕ даёт дату/время твита и НЕ даёт стабильный X user_id (только handle).
+  "Строго 24 часа" доказать нельзя. Свежесть обеспечивается адресом кошелька в тексте + одноразовый tweet.
+- Смена @handle не даёт повторно использовать тот же твит/кошелек (связки одноразовые в KV).
+- Останавливает повтор и "1 автор/твит = 1 кошелек", но НЕ ферму из множества разных X-аккаунтов.
+- Работает только для публичных твитов.
+
+ФАЙЛЫ
+- api/verify.js          - проверка oEmbed + KV + подпись EIP-712 attestation
+- api/_lib/kv.js         - Upstash/memory KV
+- api/tweet.js           - генерация текста твита (включает адрес кошелька)
+- src/Faucet.jsx         - UI флоу (генерация, ссылка на твит, verify, thank you)
+- src/config.js          - адрес контракта/chain/ABI
+- src/styles.css         - стили формы/thank-you
+- .env.example           - шаблон env
+
+БЫСТРАЯ ПРОВЕРКА ПОСЛЕ DEPLOY
+1) В Vercel добавлены UPSTASH_REDIS_REST_URL и UPSTASH_REDIS_REST_TOKEN.
+2) Сделан Redeploy.
+3) Connect wallet -> Generate tweet -> Publish tweet (public).
+4) Вставить ссылку на твит -> Verify tweet - Get 7 days.
+5) Получить "You're in" + подпись on-chain, затем Claim работает по правилам контракта.
+6) Повтор с тем же твитом/кошельком/автором должен быть отклонён.

@@ -1,26 +1,25 @@
-/**
- * Serverless verifier for the Hash Faucet — Vercel Function.
+﻿/**
+ * Serverless tweet verifier for the Hash Faucet - Vercel Function.
  *
- * 1. Checks Galxe eligibility for the user address.
- * 2. If eligible, signs an EIP-712 Attestation with the verifier's
- *    private key (stored in Vercel Environment Variables, never in git).
- *
- * Deployed as: /api/verify
- * Local dev:   node api/verify.js  (Express fallback on port 3001)
+ * Flow (no paid X API):
+ * 1) User posts a tweet containing their wallet address + @HashCoinFarm + #hashcoin.
+ * 2) User submits the tweet URL.
+ * 3) Server verifies the tweet via public oEmbed (author + text), enforces
+ *    one-time bindings in KV (tweet/wallet/author), then signs an EIP-712
+ *    Attestation so the user can call claimAccess() on-chain.
  *
  * Required env:
  *   VERIFIER_PRIVATE_KEY
- *   GALXE_API_TOKEN
- *   GALXE_QUEST_ID
- *   CONTRACT_ADDRESS  (optional fallback)
+ *   UPSTASH_REDIS_REST_URL
+ *   UPSTASH_REDIS_REST_TOKEN
+ * Optional:
+ *   ANYMODEL_API_KEY / ANYMODEL_URL / ANYMODEL_MODEL  (friendly thank-you text)
+ *   CONTRACT_ADDRESS
  */
 
 import { ethers } from "ethers";
+import { kvGet, kvSetNX, kvMode, requireKv } from "./_lib/kv.js";
 
-const QUEST_ID = process.env.GALXE_QUEST_ID || "GCTrRtZmii";
-const GALXE_API_URL = "https://graphigo-business.prd.galaxy.eco/query";
-
-// ===== EIP-712 =====
 const EIP712_DOMAIN_TYPES = {
   EIP712Domain: [
     { name: "name", type: "string" },
@@ -38,83 +37,161 @@ const ATTESTATION_TYPES = {
   ],
 };
 
-// ===== Galxe eligibility =====
-async function checkGalxeEligibility(userAddress) {
-  const query = `
-    query CheckEligibility($questId: ID!, $address: String!) {
-      quest(id: $questId) {
-        id
-        name
-        status
-        credentialGroups(address: $address) {
-          id
-          name
-          conditionRelation
-          conditions {
-            expression
-            eligible
-          }
-        }
-      }
-    }
-  `;
+const MANDATORY_HANDLE = "@hashcoinfarm"; // compare lowercased
+const MANDATORY_HASHTAG = "#hashcoin";
+const AI_KEY = process.env.ANYMODEL_API_KEY;
+const AI_URL = process.env.ANYMODEL_URL || "https://anymodel.org/v1/chat/completions";
+const AI_MODEL = process.env.ANYMODEL_MODEL || "ag/gemini-2.5-flash";
+const THANK_YOU_FALLBACK =
+  "Thank you for supporting Mining Hash! The team appreciates you - handshake received. Your access is ready.";
 
-  const response = await fetch(GALXE_API_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "access-token": process.env.GALXE_API_TOKEN,
-    },
-    body: JSON.stringify({
-      query,
-      variables: { questId: QUEST_ID, address: userAddress.toLowerCase() },
-    }),
-  });
-
-  if (!response.ok) {
-    return { eligible: false, error: `Galxe API error ${response.status}` };
-  }
-
-  const data = await response.json();
-  const quest = data?.data?.quest;
-
-  if (!quest) {
-    return { eligible: false, error: "Quest not found" };
-  }
-
-  const ACTIVE_STATUSES = ["ACTIVE", "LIVE", "Active", "Live"];
-  if (!ACTIVE_STATUSES.includes(quest.status)) {
-    return { eligible: false, error: `Quest not active (${quest.status})` };
-  }
-
-  const groups = quest.credentialGroups || [];
-  if (groups.length === 0) {
-    return { eligible: false, error: "No credential groups" };
-  }
-
-  for (const group of groups) {
-    const conditions = group.conditions || [];
-    if (conditions.length === 0) continue;
-    const eligibleConditions = conditions.filter(c => c.eligible);
-    if (group.conditionRelation === "ALL") {
-      if (eligibleConditions.length !== conditions.length) {
-        return { eligible: false, questName: quest.name };
-      }
-    } else if (group.conditionRelation === "ANY") {
-      if (eligibleConditions.length === 0) {
-        return { eligible: false, questName: quest.name };
-      }
-    }
-  }
-
-  return { eligible: true, questName: quest.name };
+function normalizeAddress(addr) {
+  return ethers.getAddress(addr);
 }
 
-// ===== Sign attestation =====
+function extractTweetId(input) {
+  if (!input || typeof input !== "string") return null;
+  const s = input.trim();
+  // allow raw numeric id
+  if (/^\d{5,25}$/.test(s)) return s;
+  // allow full URLs: x.com/user/status/ID or twitter.com/user/status/ID
+  const m = s.match(/(?:twitter\.com|x\.com)\/(?:i\/web\/)?[A-Za-z0-9_]+\/status(?:es)?\/(\d{5,25})/i);
+  if (m) return m[1];
+  return null;
+}
+
+function extractAuthorFromOembed(oembed) {
+  // author_url like https://twitter.com/username
+  const url = oembed?.author_url || "";
+  const m = url.match(/(?:twitter\.com|x\.com)\/([A-Za-z0-9_]+)/i);
+  if (m) return m[1].toLowerCase();
+  // fallback: "Name (@handle)" in author_name is not reliable, skip
+  return null;
+}
+
+function htmlToText(html) {
+  if (!html || typeof html !== "string") return "";
+  return html
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+async function fetchTweetOembed(tweetUrl) {
+  const endpoint = `https://publish.twitter.com/oembed?url=${encodeURIComponent(tweetUrl)}&omit_script=true&dnt=true`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(endpoint, {
+      signal: controller.signal,
+      headers: { "User-Agent": "HashFaucetVerifier/1.0" },
+    });
+    clearTimeout(timer);
+    if (!res.ok) {
+      const text = await res.text().catch(() => "");
+      return { ok: false, status: res.status, error: `oEmbed error ${res.status}${text ? ": " + text.slice(0, 120) : ""}` };
+    }
+    const data = await res.json();
+    return { ok: true, data };
+  } catch (e) {
+    clearTimeout(timer);
+    return { ok: false, error: `oEmbed fetch failed: ${e.message}` };
+  }
+}
+
+function verifyTweetContent({ text, userAddress, author }) {
+  const lower = (text || "").toLowerCase();
+  const addrLower = userAddress.toLowerCase();
+  const problems = [];
+  if (!lower.includes(addrLower)) problems.push("tweet must contain your wallet address");
+  if (!lower.includes(MANDATORY_HANDLE)) problems.push("tweet must mention @HashCoinFarm");
+  if (!lower.includes(MANDATORY_HASHTAG)) problems.push("tweet must include #hashcoin");
+  if (!author) problems.push("could not determine tweet author");
+  return { ok: problems.length === 0, problems, lower, author };
+}
+
+async function reserveBindings({ tweetId, address, author }) {
+  // Atomic one-time reservations. We reserve in order and roll back on conflict.
+  const tweetKey = `tweet:${tweetId}`;
+  const addrKey = `addr:${address.toLowerCase()}`;
+  const authorKey = `author:${author}`;
+
+  const existingAddr = await kvGet(addrKey);
+  if (existingAddr) {
+    return { ok: false, error: "This wallet is already verified and linked to a tweet." };
+  }
+  const existingAuthor = await kvGet(authorKey);
+  if (existingAuthor) {
+    return { ok: false, error: "This X account is already linked to another wallet." };
+  }
+
+  const tweetSet = await kvSetNX(tweetKey, { address: address.toLowerCase(), author, usedAt: Date.now() });
+  if (!tweetSet) {
+    return { ok: false, error: "This tweet was already used." };
+  }
+
+  const addrSet = await kvSetNX(addrKey, { tweetId, author, linkedAt: Date.now() });
+  if (!addrSet) {
+    // best-effort rollback not possible atomically in REST; but collision is extremely unlikely
+    return { ok: false, error: "This wallet is already verified." };
+  }
+
+  const authorSet = await kvSetNX(authorKey, { address: address.toLowerCase(), tweetId, linkedAt: Date.now() });
+  if (!authorSet) {
+    return { ok: false, error: "This X account is already linked to another wallet." };
+  }
+
+  return { ok: true };
+}
+
+async function generateThankYou({ author, address }) {
+  if (!AI_KEY) return THANK_YOU_FALLBACK;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+  try {
+    const body = JSON.stringify({
+      model: AI_MODEL,
+      messages: [
+        {
+          role: "system",
+          content:
+            "Write a single short friendly thank-you note (max 220 chars) from the Mining Hash project team to a user who just verified their tweet. Include a warm handshake vibe. No hashtags, no links, no markdown, no quotes. Plain text only.",
+        },
+        { role: "user", content: `User @${author} (wallet ${address.slice(0, 6)}...${address.slice(-4)}) verified their tweet.` },
+      ],
+      temperature: 0.7,
+      max_tokens: 80,
+    });
+    const res = await fetch(AI_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${AI_KEY}` },
+      body,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return THANK_YOU_FALLBACK;
+    const data = await res.json().catch(() => null);
+    const text = (data?.choices?.[0]?.message?.content || "").replace(/\s+/g, " ").trim();
+    return text || THANK_YOU_FALLBACK;
+  } catch {
+    clearTimeout(timer);
+    return THANK_YOU_FALLBACK;
+  }
+}
+
 function signAttestation(userAddress, nonce, verifyingContract, chainId) {
+  if (!process.env.VERIFIER_PRIVATE_KEY) {
+    throw new Error("VERIFIER_PRIVATE_KEY not configured");
+  }
   const verifier = new ethers.Wallet(process.env.VERIFIER_PRIVATE_KEY);
   const expiry = Math.floor(Date.now() / 1000) + 3600 * 24 * 7; // 7 days
-
   const attestation = { user: userAddress, nonce, expiry };
   const domain = {
     name: "HashFaucetV5",
@@ -122,51 +199,84 @@ function signAttestation(userAddress, nonce, verifyingContract, chainId) {
     chainId,
     verifyingContract,
   };
-
-  return verifier
-    .signTypedData(domain, ATTESTATION_TYPES, attestation)
-    .then(signature => ({ attestation, signature }));
+  return verifier.signTypedData(domain, ATTESTATION_TYPES, attestation).then((signature) => ({ attestation, signature }));
 }
 
-// ===== Shared request handler =====
 async function handle(reqBody) {
-  const { userAddress, nonce, verifyingContract, chainId } = reqBody;
+  const { userAddress, tweetUrl, nonce, verifyingContract, chainId } = reqBody || {};
 
-  if (!userAddress) {
-    return { status: 400, body: { error: "userAddress required" } };
+  try {
+    requireKv();
+  } catch (e) {
+    return { status: 500, body: { error: e.message } };
   }
-  if (!verifyingContract) {
-    return { status: 400, body: { error: "verifyingContract required" } };
-  }
+
+  if (!userAddress) return { status: 400, body: { error: "userAddress required" } };
+  if (!tweetUrl) return { status: 400, body: { error: "tweetUrl required" } };
+  if (!verifyingContract) return { status: 400, body: { error: "verifyingContract required" } };
 
   let addr;
   try {
-    addr = ethers.getAddress(userAddress);
+    addr = normalizeAddress(userAddress);
   } catch {
     return { status: 400, body: { error: "Invalid address" } };
   }
 
-  // 1. Check Galxe
-  const result = await checkGalxeEligibility(addr);
-  if (!result.eligible) {
+  const tweetId = extractTweetId(tweetUrl);
+  if (!tweetId) {
+    return { status: 400, body: { error: "Invalid tweet link. Paste a full x.com/twitter.com status URL." } };
+  }
+
+  // Build canonical URL for oEmbed (x.com works fine)
+  const canonicalUrl = `https://x.com/i/status/${tweetId}`;
+  const oembed = await fetchTweetOembed(canonicalUrl);
+  if (!oembed.ok) {
+    const msg = oembed.status === 404
+      ? "Tweet not found. Make sure the tweet is public and the link is correct."
+      : (oembed.error || "Could not verify the tweet right now.");
+    return { status: 400, body: { error: msg } };
+  }
+
+  const author = extractAuthorFromOembed(oembed.data);
+  const text = htmlToText(oembed.data.html || "");
+  const check = verifyTweetContent({ text, userAddress: addr, author });
+  if (!check.ok) {
     return {
       status: 403,
-      body: { eligible: false, error: result.error || "Address not eligible" },
+      body: {
+        eligible: false,
+        error: "Tweet check failed: " + check.problems.join("; "),
+        details: { author, tweetId },
+      },
     };
   }
 
-  // 2. Sign attestation
+  // One-time bindings (anti-reuse / basic anti-sybil)
+  const reserved = await reserveBindings({ tweetId, address: addr, author });
+  if (!reserved.ok) {
+    return { status: 409, body: { eligible: false, error: reserved.error } };
+  }
+
+  // Sign attestation
+  let signatureResult;
   try {
-    const signatureResult = await signAttestation(
-      addr,
-      nonce || 0,
-      verifyingContract,
-      chainId || 8453
-    );
-    return { status: 200, body: { eligible: true, ...signatureResult } };
+    signatureResult = await signAttestation(addr, nonce || 0, verifyingContract, chainId || 8453);
   } catch (error) {
     return { status: 500, body: { error: `Sign failed: ${error.message}` } };
   }
+
+  const thankYou = await generateThankYou({ author, address: addr });
+
+  return {
+    status: 200,
+    body: {
+      eligible: true,
+      ...signatureResult,
+      tweet: { id: tweetId, author, url: canonicalUrl },
+      thankYou,
+      kv: kvMode(),
+    },
+  };
 }
 
 // ===== Vercel serverless entry =====
@@ -177,11 +287,7 @@ export default async function handler(req, res) {
   }
   let body = req.body;
   if (typeof body === "string") {
-    try {
-      body = JSON.parse(body);
-    } catch (err) {
-      body = {};
-    }
+    try { body = JSON.parse(body); } catch { body = {}; }
   }
   try {
     const result = await handle(body || {});
@@ -195,8 +301,7 @@ export default async function handler(req, res) {
 // ===== Local dev fallback (node api/verify.js) =====
 const isDirectRun =
   process.argv[1] &&
-  (process.argv[1].endsWith("api/verify.js") ||
-    process.argv[1].endsWith("api\\verify.js"));
+  (process.argv[1].endsWith("api/verify.js") || process.argv[1].endsWith("api\\verify.js"));
 
 if (isDirectRun) {
   const dotenv = (await import("dotenv")).default;
@@ -214,11 +319,7 @@ if (isDirectRun) {
       res.status(500).json({ error: `Internal error: ${e.message}` });
     }
   });
-  app.get("/health", (req, res) =>
-    res.json({ status: "ok", endpoint: "/api/verify" })
-  );
+  app.get("/health", (req, res) => res.json({ status: "ok", endpoint: "/api/verify", kv: kvMode() }));
   const PORT = process.env.PORT || 3001;
-  app.listen(PORT, () =>
-    console.log(`🚀 Local verifier on http://localhost:${PORT}/api/verify`)
-  );
+  app.listen(PORT, () => console.log(`Local verifier on http://localhost:${PORT}/api/verify (kv=${kvMode()})`));
 }

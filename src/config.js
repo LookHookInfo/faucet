@@ -19,9 +19,6 @@ export const CONTRACT_ADDRESS =
 // When running locally with `npm run dev`, Vite proxies /api to http://localhost:3001.
 export const VERIFIER_SERVER = ""; // empty = same origin /api/verify
 
-export const GALXE_QUEST_URL =
-  "https://app.galxe.com/quest/bAFdwDecXS6NRWsbYqVAgh/GCTrRtZmii";
-
 // BASE chain id
 export const CHAIN_ID = 8453;
 

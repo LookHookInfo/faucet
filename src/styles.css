@@ -829,3 +829,52 @@ footer {
     animation: none;
   }
 }
+/* ===== Tweet link verify ===== */
+.tweet-link-input {
+  width: 100%;
+  padding: 14px 14px;
+  border-radius: 12px;
+  border: 1px solid #2a2a3e;
+  background: #0a0a14;
+  color: #e0e0e0;
+  font-size: 14px;
+  outline: none;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.tweet-link-input::placeholder { color: #5b6170; }
+.tweet-link-input:focus {
+  border-color: #6366f1;
+  box-shadow: 0 0 0 3px rgba(99,102,241,0.15);
+}
+.verify-section .tweet-limit-note { margin-top: 10px; }
+
+/* ===== Thank you card ===== */
+.thankyou-card {
+  margin-top: 16px;
+  background: linear-gradient(180deg, #141a2a 0%, #121222 100%);
+  border: 1px solid #2f3a66;
+  border-radius: 14px;
+  padding: 22px 18px;
+  text-align: center;
+  box-shadow: 0 8px 28px rgba(40, 50, 120, 0.25);
+}
+.thankyou-hand { font-size: 36px; line-height: 1; margin-bottom: 10px; }
+.thankyou-title {
+  font-size: 20px;
+  font-weight: 700;
+  color: #fff;
+  margin-bottom: 8px;
+}
+.thankyou-text {
+  color: #cfd5e6;
+  font-size: 14px;
+  line-height: 1.6;
+  margin-bottom: 10px;
+}
+.thankyou-meta {
+  color: #8b93a7;
+  font-size: 12px;
+  margin-bottom: 14px;
+  word-break: break-word;
+}
+.thankyou-card .btn { max-width: 260px; margin: 0 auto; }

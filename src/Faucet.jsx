@@ -8,7 +8,6 @@ import {
   walletConnectProjectId,
   CONTRACT_ADDRESS,
   VERIFIER_SERVER,
-  GALXE_QUEST_URL,
   CHAIN_ID,
   CONTRACT_ABI,
   MULTICALL3_ADDRESS,
@@ -22,30 +21,25 @@ const TWEET_TIPS = [
   "Crafting the perfect words...",
   "AI is thinking about your project...",
   "Mixing hashtags with personality...",
-  "Almost ready — polishing the text...",
+  "Almost ready - polishing the text...",
   "Your tweet is taking shape...",
   "Great tweets take a moment...",
   "Optimizing for 280 characters...",
   "Adding some crypto flair...",
 ];
 
-// Guaranteed local fallback tweets — used if the server ever returns an error
-// or an empty result, so the user ALWAYS gets a usable tweet, no matter what.
+// Guaranteed local fallback tweets - used if the server ever returns an error.
 const FALLBACK_TWEETS = [
-  `Mining Hash: mine HASH on Base via NFT gear & staking. Join the Galxe quest and earn rewards free. @HashCoinFarm #hashcoin https://app.galxe.com/quest/bAFdwDecXS6NRWsbYqVAgh`,
-  `Turn engagement into HASH. Mining Hash mines on-chain with NFT equipment — no hardware. Complete the @HashCoinFarm quest on Galxe. #hashcoin https://app.galxe.com/quest/bAFdwDecXS6NRWsbYqVAgh`,
-  `A full Web3 mining ecosystem on Base. Join Mining Hash, take the Galxe quest and start earning #hashcoin today. @HashCoinFarm https://app.galxe.com/quest/bAFdwDecXS6NRWsbYqVAgh`,
-  `Own the machine. @HashCoinFarm #hashcoin — mine HASH on Base, stake NFTs, vote, launch. Free rewards via the Galxe quest. https://app.galxe.com/quest/bAFdwDecXS6NRWsbYqVAgh`,
+  `Mining Hash on Base: mine HASH via NFT gear & staking. My wallet {ADDR} joins the faucet. @HashCoinFarm #hashcoin https://faucet.lookhook.info`,
+  `Joining Mining Hash faucet on Base. Wallet {ADDR} @HashCoinFarm #hashcoin https://faucet.lookhook.info`,
 ];
 
 function pickFallback(address) {
   const h = (address || "0").split("").reduce((a, c) => a + c.charCodeAt(0), 0);
-  return FALLBACK_TWEETS[h % FALLBACK_TWEETS.length];
+  return FALLBACK_TWEETS[h % FALLBACK_TWEETS.length].replace("{ADDR}", address || "");
 }
 
 // ===== Tweet cooldown + cache (localStorage) =====
-// One free generation every 4 hours per wallet, and the last generated tweet
-// is cached so a user who closed the window by accident still recovers it.
 const TWEET_COOLDOWN_MS = 4 * 60 * 60 * 1000; // 4 hours
 
 function tweetStorageKey(address, kind) {
@@ -81,10 +75,7 @@ function readTweetCooldown(address) {
 
 function writeTweetCooldown(address) {
   try {
-    localStorage.setItem(
-      tweetStorageKey(address, "cooldown"),
-      String(Date.now())
-    );
+    localStorage.setItem(tweetStorageKey(address, "cooldown"), String(Date.now()));
   } catch {}
 }
 
@@ -98,7 +89,6 @@ function formatCooldown(msLeft) {
   return `${s}s`;
 }
 
-// Wallets available in the Thirdweb connect button
 const wallets = [
   createWallet("io.metamask"),
   createWallet("io.rabby"),
@@ -108,7 +98,6 @@ const wallets = [
   createWallet("app.phantom"),
 ];
 
-// Find EIP-1193 provider in the window (Rabby/MetaMask/any)
 function getWindowProvider() {
   if (window.ethereum) return window.ethereum;
   return null;
@@ -117,8 +106,8 @@ function getWindowProvider() {
 export default function Faucet({ client: clientProp }) {
   const account = useActiveAccount();
   const [status, setStatus] = useState(null); // { hasAccess, expiryTs, claimableAtTs }
-  const [balance, setBalance] = useState(null); // HASH amount
-  const [reward, setReward] = useState(null); // HASH amount
+  const [balance, setBalance] = useState(null);
+  const [reward, setReward] = useState(null);
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [loading, setLoading] = useState(false);
   const [tweetLoading, setTweetLoading] = useState(false);
@@ -130,28 +119,27 @@ export default function Faucet({ client: clientProp }) {
   const [tweetElapsed, setTweetElapsed] = useState(0);
   const [cooldownLeft, setCooldownLeft] = useState(0);
   const [contractCopied, setContractCopied] = useState(false);
+
+  const [tweetUrl, setTweetUrl] = useState("");
+  const [verifying, setVerifying] = useState(false);
+  const [thankYou, setThankYou] = useState("");
+  const [verifiedTweet, setVerifiedTweet] = useState(null); // {id, author, url}
+
   const tweetTipIndex = useRef(0);
   const toast = useToast();
 
   const walletAddress = account?.address;
 
-  // Derived UI state — computed from on-chain timestamps + local clock (no RPC).
-  const timeLeft = status?.hasAccess
-    ? Math.max(0, (status?.expiryTs || 0) - now)
-    : 0;
-  const timeUntilClaim = status
-    ? Math.max(0, (status?.claimableAtTs || 0) - now)
-    : 0;
+  const timeLeft = status?.hasAccess ? Math.max(0, (status?.expiryTs || 0) - now) : 0;
+  const timeUntilClaim = status ? Math.max(0, (status?.claimableAtTs || 0) - now) : 0;
   const accessActive = Boolean(status?.hasAccess && timeLeft > 0);
   const canClaimNow = Boolean(accessActive && timeUntilClaim === 0);
 
-  // Local clock for live countdowns — pure client-side, zero RPC.
   useEffect(() => {
     const t = setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => clearInterval(t);
   }, []);
 
-  // Cooldown: refresh remaining time every second while > 0.
   useEffect(() => {
     if (!walletAddress) return;
     const tick = () => {
@@ -166,7 +154,6 @@ export default function Faucet({ client: clientProp }) {
 
   const hasCachedTweet = Boolean(walletAddress) && Boolean(readTweetCache(walletAddress));
 
-  // Restore a cached tweet (from an accidental close) for the connected wallet.
   function restoreCachedTweet() {
     if (!walletAddress) return false;
     const cached = readTweetCache(walletAddress);
@@ -180,16 +167,11 @@ export default function Faucet({ client: clientProp }) {
     return false;
   }
 
-  // Resolve backend URL: empty = same-origin /api/verify (Vercel), else custom
-  const apiBase = VERIFIER_SERVER
-    ? VERIFIER_SERVER.replace(/\/+$/, "")
-    : "";
+  const apiBase = VERIFIER_SERVER ? VERIFIER_SERVER.replace(/\/+$/, "") : "";
 
-  // Get ethers signer via EIP-1193 (window.ethereum)
   async function getSigner() {
     const provider = getWindowProvider();
-    if (!provider)
-      throw new Error("No wallet found in browser. Install Rabby/MetaMask.");
+    if (!provider) throw new Error("No wallet found in browser. Install Rabby/MetaMask.");
     const browser = new ethers.BrowserProvider(provider);
     return await browser.getSigner();
   }
@@ -206,7 +188,6 @@ export default function Faucet({ client: clientProp }) {
       const mcIface = new ethers.Interface(MULTICALL3_ABI);
       const faucetIface = new ethers.Interface(CONTRACT_ABI);
 
-      // All view reads batched into a single eth_call (Multicall3).
       const calls = [
         { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("getAccessStatus", [walletAddress]) },
         { target: CONTRACT_ADDRESS, callData: faucetIface.encodeFunctionData("getTimeUntilNextClaim", [walletAddress]) },
@@ -217,22 +198,10 @@ export default function Faucet({ client: clientProp }) {
       const hex = await provider.call({ to: MULTICALL3_ADDRESS, data });
       const [results] = mcIface.decodeFunctionResult("tryAggregate", hex);
 
-      const [hasAccess, expiry] = faucetIface.decodeFunctionResult(
-        "getAccessStatus",
-        results[0].returnData
-      );
-      const tUntil = faucetIface.decodeFunctionResult(
-        "getTimeUntilNextClaim",
-        results[1].returnData
-      )[0];
-      const bal = faucetIface.decodeFunctionResult(
-        "getFaucetBalance",
-        results[2].returnData
-      )[0];
-      const rew = faucetIface.decodeFunctionResult(
-        "rewardAmount",
-        results[3].returnData
-      )[0];
+      const [hasAccess, expiry] = faucetIface.decodeFunctionResult("getAccessStatus", results[0].returnData);
+      const tUntil = faucetIface.decodeFunctionResult("getTimeUntilNextClaim", results[1].returnData)[0];
+      const bal = faucetIface.decodeFunctionResult("getFaucetBalance", results[2].returnData)[0];
+      const rew = faucetIface.decodeFunctionResult("rewardAmount", results[3].returnData)[0];
 
       const nowS = Math.floor(Date.now() / 1000);
       setStatus({
@@ -248,12 +217,10 @@ export default function Faucet({ client: clientProp }) {
     }
   }, [walletAddress]);
 
-  // Refresh status on wallet change
   useEffect(() => {
     refreshStatus();
   }, [refreshStatus, walletAddress]);
 
-  // Tweet generation tip rotation
   useEffect(() => {
     if (!tweetLoading) return;
     const interval = setInterval(() => {
@@ -263,7 +230,6 @@ export default function Faucet({ client: clientProp }) {
     return () => clearInterval(interval);
   }, [tweetLoading]);
 
-  // Tweet elapsed timer
   useEffect(() => {
     if (!tweetLoading) { setTweetElapsed(0); return; }
     const interval = setInterval(() => setTweetElapsed((e) => e + 1), 1000);
@@ -278,7 +244,7 @@ export default function Faucet({ client: clientProp }) {
   }
 
   function formatAmount(n) {
-    if (n == null || !Number.isFinite(n)) return "—";
+    if (n == null || !Number.isFinite(n)) return "-";
     return n.toFixed(2) + " HASH";
   }
 
@@ -289,42 +255,37 @@ export default function Faucet({ client: clientProp }) {
 
   async function claimAccess() {
     if (!walletAddress) return;
-    setLoading(true);
+    if (!tweetUrl.trim()) {
+      toast("Paste your tweet link first", "error");
+      return;
+    }
+    setVerifying(true);
     try {
       const signer = await getSigner();
-
       const base = VERIFIER_SERVER.replace(/\/+$/, "");
-      // When VERIFIER_SERVER is empty, the backend lives at /api/verify
-      // on the same origin (Vercel serverless function).
       const verifyUrl = base ? base + "/verify" : "/api/verify";
       const res = await fetch(verifyUrl, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userAddress: walletAddress,
+          tweetUrl: tweetUrl.trim(),
           nonce: 0,
           verifyingContract: CONTRACT_ADDRESS,
           chainId: CHAIN_ID,
         }),
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        toast(err.error || "Not eligible yet", "error");
-        window.open(GALXE_QUEST_URL, "_blank");
+        toast(data.error || "Tweet verification failed", "error");
         return;
       }
 
-      const data = await res.json();
-      const contract = new ethers.Contract(
-        CONTRACT_ADDRESS,
-        CONTRACT_ABI,
-        signer
-      );
+      const contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
       const tx = await contract.claimAccess(data.attestation, data.signature);
       await tx.wait();
 
-      // Optimistic update — UI reflects the new state instantly (no RPC read).
       const nowS = Math.floor(Date.now() / 1000);
       setStatus({
         hasAccess: true,
@@ -332,12 +293,14 @@ export default function Faucet({ client: clientProp }) {
         claimableAtTs: nowS,
       });
       setNow(nowS);
+      setThankYou(data.thankYou || "Thank you! The team appreciates you. Handshake received.");
+      setVerifiedTweet(data.tweet || null);
 
       toast("Access granted! 7 days active.", "success");
     } catch (e) {
       toast(e.reason || e.message || "Something went wrong", "error");
     } finally {
-      setLoading(false);
+      setVerifying(false);
     }
   }
 
@@ -346,28 +309,17 @@ export default function Faucet({ client: clientProp }) {
     setLoading(true);
     try {
       const signer = await getSigner();
-      const contract = new ethers.Contract(
-        CONTRACT_ADDRESS,
-        CONTRACT_ABI,
-        signer
-      );
+      const contract = new ethers.Contract(CONTRACT_ADDRESS, CONTRACT_ABI, signer);
       const tx = await contract.claim();
       await tx.wait();
 
-      // Optimistic update: 24h cooldown starts now, faucet balance drops.
       const nowS = Math.floor(Date.now() / 1000);
-      setStatus(s =>
+      setStatus((s) =>
         s
           ? { ...s, claimableAtTs: nowS + 24 * 3600 }
-          : {
-              hasAccess: true,
-              expiryTs: nowS + 7 * 24 * 3600,
-              claimableAtTs: nowS + 24 * 3600,
-            }
+          : { hasAccess: true, expiryTs: nowS + 7 * 24 * 3600, claimableAtTs: nowS + 24 * 3600 }
       );
-      setBalance(b =>
-        b == null ? b : Math.max(0, Math.round((b - (reward ?? 0)) * 100) / 100)
-      );
+      setBalance((b) => (b == null ? b : Math.max(0, Math.round((b - (reward ?? 0)) * 100) / 100)));
       setNow(nowS);
 
       toast("Tokens claimed!", "success");
@@ -380,15 +332,9 @@ export default function Faucet({ client: clientProp }) {
 
   async function generateTweet() {
     if (tweetLoading) return;
-    if (!walletAddress) {
-      toast("Connect your wallet first", "error");
-      return;
-    }
+    if (!walletAddress) { toast("Connect your wallet first", "error"); return; }
     if (cooldownLeft > 0) {
-      toast(
-        "You can generate again in " + formatCooldown(cooldownLeft),
-        "info"
-      );
+      toast("You can generate again in " + formatCooldown(cooldownLeft), "info");
       return;
     }
 
@@ -399,19 +345,14 @@ export default function Faucet({ client: clientProp }) {
     setTweetModalOpen(true);
 
     let returnedTweet = "";
-
     try {
       const base = VERIFIER_SERVER.replace(/\/+$/, "");
-      const tweetUrl = base ? base + "/tweet" : "/api/tweet";
-
-      // Hard-fail after 20s so the overlay never hangs forever. The server
-      // falls back to templates in ~5s, so this is just a safety net.
+      const tweetUrlApi = base ? base + "/tweet" : "/api/tweet";
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 20000);
-
       let res;
       try {
-        res = await fetch(tweetUrl, {
+        res = await fetch(tweetUrlApi, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: controller.signal,
@@ -420,7 +361,6 @@ export default function Faucet({ client: clientProp }) {
       } finally {
         clearTimeout(timeout);
       }
-
       const data = await res.json().catch(() => ({}));
       if (res.ok && data.tweet) {
         returnedTweet = String(data.tweet).trim();
@@ -428,60 +368,32 @@ export default function Faucet({ client: clientProp }) {
         setTweetError(data.error || "The server could not generate a tweet.");
       }
     } catch (e) {
-      if (e.name === "AbortError") {
-        setTweetError("Timed out — the server took too long.");
-      } else {
-        setTweetError(e.message || "Could not reach the server.");
-      }
+      if (e.name === "AbortError") setTweetError("Timed out - the server took too long.");
+      else setTweetError(e.message || "Could not reach the server.");
     }
 
-    // Guarantee a result: if the server failed or returned empty, use a local
-    // template. The user ALWAYS gets a usable tweet to copy or publish.
     if (!returnedTweet) {
-      setTweetError(
-        (prev) => (prev ? prev + " Using a fallback tweet instead." : "Using a fallback tweet.")
-      );
+      setTweetError((prev) => (prev ? prev + " Using a fallback tweet instead." : "Using a fallback tweet."));
       returnedTweet = pickFallback(walletAddress);
     }
-
-    // Never let a "$HASH"-style ticker slip in — the "$" ticker points at a
-    // different project's token, so we always use the plain "HASH" name.
     returnedTweet = returnedTweet.replace(/\$HASH\b/gi, "HASH");
-
-    // Persist the result and start the 4-hour cooldown (only for the wallet
-    // that generated it), so spam isn't rewarded but accidents are recoverable.
     writeTweetCache(walletAddress, returnedTweet);
     writeTweetCooldown(walletAddress);
     setCooldownLeft(TWEET_COOLDOWN_MS);
-
     setGeneratedTweet(returnedTweet);
     setTweetLoading(false);
   }
 
-  // Handles the "Generate" click: during cooldown show the cached tweet,
-  // once cooldown expires generate a fresh one.
   function handleGenerateClick() {
-    if (!walletAddress) {
-      toast("Connect your wallet first", "error");
-      return;
-    }
-    // Within cooldown — no new generation allowed. Show the cached tweet if we
-    // have one, otherwise just tell the user when they can generate again.
+    if (!walletAddress) { toast("Connect your wallet first", "error"); return; }
     if (cooldownLeft > 0) {
       if (restoreCachedTweet()) {
-        toast(
-          "Your saved tweet is shown. New one in " + formatCooldown(cooldownLeft),
-          "info"
-        );
+        toast("Your saved tweet is shown. New one in " + formatCooldown(cooldownLeft), "info");
       } else {
-        toast(
-          "You can generate again in " + formatCooldown(cooldownLeft),
-          "info"
-        );
+        toast("You can generate again in " + formatCooldown(cooldownLeft), "info");
       }
       return;
     }
-    // Cooldown expired — always generate a fresh tweet.
     generateTweet();
   }
 
@@ -493,7 +405,7 @@ export default function Faucet({ client: clientProp }) {
       toast("Tweet copied to clipboard!", "success");
       setTimeout(() => setCopied(false), 2000);
     } catch (e) {
-      toast(generatedTweet.replace(/\s+/g, " ").slice(0, 90) + "…", "info");
+      toast(generatedTweet.replace(/\s+/g, " ").slice(0, 90) + "...", "info");
     }
   }
 
@@ -515,7 +427,7 @@ export default function Faucet({ client: clientProp }) {
     }
   }
 
-  async function publishTweet() {
+  function publishTweet() {
     if (!generatedTweet) return;
     window.open(
       "https://twitter.com/intent/tweet?text=" + encodeURIComponent(generatedTweet),
@@ -524,32 +436,20 @@ export default function Faucet({ client: clientProp }) {
     );
   }
 
+  function shareAgain() {
+    const text = `I just verified my tweet and got faucet access on Mining Hash! @HashCoinFarm #hashcoin https://faucet.lookhook.info`;
+    window.open("https://twitter.com/intent/tweet?text=" + encodeURIComponent(text), "_blank", "noopener,noreferrer");
+  }
+
   return (
     <div className="page">
-      {/* Tweet modal — stays open until the user closes it (X) */}
       {tweetModalOpen && (
         <div className="tweet-overlay" onClick={closeTweetModal}>
-          <div
-            className="tweet-overlay-card"
-            role="dialog"
-            aria-modal="true"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Close button (disabled while generating) */}
-            <button
-              className="tweet-modal-close"
-              onClick={closeTweetModal}
-              disabled={tweetLoading}
-              title="Close"
-            >
-              ×
-            </button>
-
+          <div className="tweet-overlay-card" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <button className="tweet-modal-close" onClick={closeTweetModal} disabled={tweetLoading} title="Close">x</button>
             {tweetLoading ? (
               <div className="tweet-overlay-body">
-                <div className="tweet-overlay-bar">
-                  <div className="tweet-overlay-bar-fill" />
-                </div>
+                <div className="tweet-overlay-bar"><div className="tweet-overlay-bar-fill" /></div>
                 <div className="tweet-overlay-icon">
                   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
                     <path d="M22 4s-.7 2.1-2 3.4c1.6 10-9.4 17.3-18 11.6 2.2.1 4.4-.6 6-2C3 15.5.5 9.6 3 5c2.2 2.6 5.6 4.1 9 4-.9-4.2 4-6.6 7-3.8 1.1 0 3-1.2 3-1.2z" />
@@ -562,51 +462,22 @@ export default function Faucet({ client: clientProp }) {
               </div>
             ) : (
               <div className="tweet-overlay-body">
-                <div className="tweet-overlay-bar">
-                  <div className="tweet-overlay-bar-fill done" />
-                </div>
-
+                <div className="tweet-overlay-bar"><div className="tweet-overlay-bar-fill done" /></div>
                 <div className="tweet-modal-head">
                   <span className="tweet-modal-title">Your tweet</span>
-                  <span
-                    className={
-                      generatedTweet && generatedTweet.length > 280
-                        ? "char-count over"
-                        : "char-count"
-                    }
-                  >
+                  <span className={generatedTweet && generatedTweet.length > 280 ? "char-count over" : "char-count"}>
                     {generatedTweet ? generatedTweet.length + "/280" : ""}
                   </span>
                 </div>
-
                 {tweetError && (
-                  <div className="tweet-modal-note">
-                    <span className="tweet-modal-note-dot" />
-                    {tweetError}
-                  </div>
+                  <div className="tweet-modal-note"><span className="tweet-modal-note-dot" />{tweetError}</div>
                 )}
-
                 <div className="tweet-preview-text">{generatedTweet}</div>
-
                 <div className="tweet-preview-actions">
-                  <button
-                    className={`btn secondary${copied ? " copied" : ""}`}
-                    onClick={copyTweet}
-                  >
-                    {copied ? "Copied!" : "Copy tweet"}
-                  </button>
-                  <button className="btn primary" onClick={publishTweet}>
-                    Publish on X
-                  </button>
+                  <button className={`btn secondary${copied ? " copied" : ""}`} onClick={copyTweet}>{copied ? "Copied!" : "Copy tweet"}</button>
+                  <button className="btn primary" onClick={publishTweet}>Publish on X</button>
                 </div>
-
-                <button
-                  className="regenerate"
-                  onClick={generateTweet}
-                  disabled={tweetLoading}
-                >
-                  Regenerate
-                </button>
+                <button className="regenerate" onClick={generateTweet} disabled={tweetLoading}>Regenerate</button>
               </div>
             )}
           </div>
@@ -616,9 +487,7 @@ export default function Faucet({ client: clientProp }) {
       <div className="container">
         <div className="card">
           <header>
-            <div className="logo">
-              <img src="/logo.webp" alt="Mining Hash" />
-            </div>
+            <div className="logo"><img src="/logo.webp" alt="Mining Hash" /></div>
             <h1>Hash Faucet</h1>
             <p>+ 7 days of Claim for each tweet</p>
           </header>
@@ -628,12 +497,7 @@ export default function Faucet({ client: clientProp }) {
               client={clientProp}
               chain={defineChain(CHAIN_ID)}
               wallets={wallets}
-              connectModal={{
-                size: "compact",
-                title: "Connect Wallet",
-                showAllWallets: true,
-                walletConnect: { projectId: walletConnectProjectId },
-              }}
+              connectModal={{ size: "compact", title: "Connect Wallet", showAllWallets: true, walletConnect: { projectId: walletConnectProjectId } }}
             />
           </div>
 
@@ -642,24 +506,15 @@ export default function Faucet({ client: clientProp }) {
               <span>Status</span>
               <b className={accessActive ? "status-on" : "status-off"}>
                 {accessActive ? "Active" : "Inactive"}
-                {accessActive && timeLeft > 0 && (
-                  <span className="timer">{formatTime(timeLeft)}</span>
-                )}
+                {accessActive && timeLeft > 0 && <span className="timer">{formatTime(timeLeft)}</span>}
               </b>
             </div>
             <Row label="Faucet balance" value={formatAmount(balance)} />
             <div className="row contract-row">
               <span>Contract</span>
               <div className="contract-copy">
-                <code className="contract-address">
-                  {CONTRACT_ADDRESS.slice(0, 8)}…
-                  {CONTRACT_ADDRESS.slice(-6)}
-                </code>
-                <button
-                  className={`contract-btn${contractCopied ? " copied" : ""}`}
-                  onClick={copyContract}
-                  title="Copy contract address"
-                >
+                <code className="contract-address">{CONTRACT_ADDRESS.slice(0, 8)}...{CONTRACT_ADDRESS.slice(-6)}</code>
+                <button className={`contract-btn${contractCopied ? " copied" : ""}`} onClick={copyContract} title="Copy contract address">
                   {contractCopied ? "Copied" : "Copy"}
                 </button>
               </div>
@@ -670,24 +525,15 @@ export default function Faucet({ client: clientProp }) {
             <div className="steps">
               <h3>Get 7 days of faucet access</h3>
               <ol>
+                <li>Connect your wallet.</li>
                 <li>
-                  Tweet about the project with{" "}
-                  <strong>@HashCoinFarm #hashcoin</strong>{" "}
-                  <a className="link-inline" onClick={handleGenerateClick} href="#">
-                    generate
-                  </a>
+                  Generate a tweet with your wallet address, <strong>@HashCoinFarm</strong> and <strong>#hashcoin</strong>{" "}
+                  <a className="link-inline" onClick={handleGenerateClick} href="#">generate</a>
                 </li>
-                <li>
-                  Complete the quest on <strong>Galxe</strong> →{" "}
-                  <a href={GALXE_QUEST_URL} target="_blank" rel="noreferrer">
-                    open quest
-                  </a>
-                </li>
-                <li>Connect your wallet here, then sign below</li>
+                <li>Publish it on X, then paste the tweet link below and verify.</li>
               </ol>
               <p className="hint">
-                Eligible once → <strong>7 days</strong> of access, claim up to{" "}
-                <strong>20 HASH</strong> daily.
+                1 wallet = 1 tweet. Eligible once - <strong>7 days</strong> of access, claim up to <strong>{reward != null ? formatAmount(reward) : "HASH"}</strong> daily.
               </p>
             </div>
           )}
@@ -698,68 +544,64 @@ export default function Faucet({ client: clientProp }) {
               <span className="tweet-tags">@HashCoinFarm #hashcoin</span>
             </div>
             {!walletAddress ? (
-              <button className="btn primary" disabled>
-                Connect wallet to generate
-              </button>
+              <button className="btn primary" disabled>Connect wallet to generate</button>
             ) : cooldownLeft > 0 && !hasCachedTweet ? (
-              <button className="btn primary" disabled>
-                Next tweet in {formatCooldown(cooldownLeft)}
-              </button>
+              <button className="btn primary" disabled>Next tweet in {formatCooldown(cooldownLeft)}</button>
             ) : (
-              <button
-                className="btn primary"
-                onClick={handleGenerateClick}
-                disabled={tweetLoading}
-              >
-                Generate a tweet
-              </button>
+              <button className="btn primary" onClick={handleGenerateClick} disabled={tweetLoading}>Generate a tweet</button>
             )}
             <p className="tweet-limit-note">
               {walletAddress && cooldownLeft > 0 && hasCachedTweet
-                ? "Your last tweet is saved. New one in " +
-                  formatCooldown(cooldownLeft) +
-                  "."
+                ? "Your last tweet is saved. New one in " + formatCooldown(cooldownLeft) + "."
                 : walletAddress
-                ? "One free generation every 4 hours."
+                ? "One free generation every 4 hours. Your wallet address is included for verification."
                 : "Connect your wallet to generate."}
             </p>
           </div>
 
-          {walletAddress && (
-            <div className="actions">
-              {!accessActive ? (
-                <>
-                  <a
-                    className="btn link"
-                    href={GALXE_QUEST_URL}
-                    target="_blank"
-                    rel="noopener"
-                  >
-                    Jump to quest →
-                  </a>
-                  <button
-                    className="btn primary"
-                    onClick={claimAccess}
-                    disabled={loading}
-                  >
-                    {loading
-                      ? "Checking..."
-                      : "Verify quest → Get 7 days"}
-                  </button>
-                </>
-              ) : (
-                <button
-                  className="btn primary"
-                  onClick={claimTokens}
-                  disabled={loading || !canClaimNow}
-                >
-                  {loading
-                    ? "Processing..."
-                    : canClaimNow
-                    ? `Claim ${parseReward(reward)}`
-                    : `Claim ${parseReward(reward)} in ${formatTime(timeUntilClaim)}`}
+          {walletAddress && !accessActive && (
+            <div className="tweet-section verify-section">
+              <div className="tweet-section-head">
+                <h3>Verify your tweet</h3>
+                <span className="tweet-tags">paste link</span>
+              </div>
+              <input
+                className="tweet-link-input"
+                type="url"
+                placeholder="https://x.com/yourname/status/..."
+                value={tweetUrl}
+                onChange={(e) => setTweetUrl(e.target.value)}
+                spellCheck={false}
+                autoComplete="off"
+              />
+              <p className="tweet-limit-note">
+                Tweet must be public and contain your wallet address + @HashCoinFarm + #hashcoin.
+              </p>
+              <div className="actions" style={{ marginTop: 12 }}>
+                <button className="btn primary" onClick={claimAccess} disabled={verifying || !tweetUrl.trim()}>
+                  {verifying ? "Verifying..." : "Verify tweet - Get 7 days"}
                 </button>
+              </div>
+            </div>
+          )}
+
+          {thankYou && (
+            <div className="thankyou-card">
+              <div className="thankyou-hand">??</div>
+              <div className="thankyou-title">You're in!</div>
+              <div className="thankyou-text">{thankYou}</div>
+              {verifiedTweet && (
+                <div className="thankyou-meta">Verified @{verifiedTweet.author} ? tweet #{verifiedTweet.id}</div>
               )}
+              <button className="btn secondary" onClick={shareAgain}>Share again (optional)</button>
+            </div>
+          )}
+
+          {walletAddress && accessActive && (
+            <div className="actions">
+              <button className="btn primary" onClick={claimTokens} disabled={loading || !canClaimNow}>
+                {loading ? "Processing..." : canClaimNow ? `Claim ${parseReward(reward)}` : `Claim ${parseReward(reward)} in ${formatTime(timeUntilClaim)}`}
+              </button>
             </div>
           )}
         </div>
