@@ -29,14 +29,44 @@ const TWEET_TIPS = [
 ];
 
 // Guaranteed local fallback tweets - used if the server ever returns an error.
-const FALLBACK_TWEETS = [
-  `Mining Hash on Base: mine HASH via NFT gear & staking. My wallet {ADDR} joins the faucet. @HashCoinFarm #hashcoin https://faucet.lookhook.info`,
-  `Joining Mining Hash faucet on Base. Wallet {ADDR} @HashCoinFarm #hashcoin https://faucet.lookhook.info`,
+const LEARN_LINKS = [
+  "https://x.com/HashCoinFarm/status/2122265133569208776",
+  "https://x.com/HashCoinFarm/status/2072581686655610985",
 ];
+const HASHTAG_POOL = ["#Base", "#Crypto", "#Airdrop", "#Web3", "#DeFi", "#NFT"];
+const OPENERS = [
+  "Faucet is live 🚰",
+  "HASH faucet is live 🚰",
+  "Mining Hash faucet is open 🚰",
+  "Free HASH faucet is live 🚰",
+];
+const CTAS = [
+  "Grab your #hashcoin from Mining Hash on Base.",
+  "Claim your #hashcoin on Mining Hash (Base).",
+  "Get your #hashcoin from Mining Hash on Base.",
+  "Mine & grab #hashcoin with Mining Hash on Base.",
+];
+function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
 
 function pickFallback(address) {
-  const h = (address || "0").split("").reduce((a, c) => a + c.charCodeAt(0), 0);
-  return FALLBACK_TWEETS[h % FALLBACK_TWEETS.length].replace("{ADDR}", address || "");
+  const addr = address || "0xYOUR_WALLET_ADDRESS";
+  const tags = shuffle(HASHTAG_POOL).slice(0, 2 + Math.floor(Math.random() * 3)).join(" ");
+  return [
+    pick(OPENERS),
+    pick(CTAS),
+    `Learn more: ${pick(LEARN_LINKS)}`,
+    "Faucet: https://faucet.lookhook.info/",
+    `Wallet: ${addr}`,
+    `@HashCoinFarm ${tags}`,
+  ].join("\n");
 }
 
 // ===== Tweet cooldown + cache (localStorage) =====
@@ -436,8 +466,31 @@ export default function Faucet({ client: clientProp }) {
     );
   }
 
-  function shareAgain() {
-    const text = `I just verified my tweet and got faucet access on Mining Hash! @HashCoinFarm #hashcoin https://faucet.lookhook.info`;
+    async function shareAgain() {
+    const base = VERIFIER_SERVER.replace(/\/+$/, "");
+    const tweetUrlApi = base ? base + "/tweet" : "/api/tweet";
+    let text = "";
+    try {
+      const res = await fetch(tweetUrlApi, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: "claim", userAddress: walletAddress }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.tweet) text = String(data.tweet).trim();
+    } catch (e) {
+      // fallback below
+    }
+    if (!text) {
+      const tags = shuffle(HASHTAG_POOL).slice(0, 2 + Math.floor(Math.random() * 3)).join(" ");
+      text = [
+        pick(["Just claimed HASH from the faucet ✅", "I got my HASH from Mining Hash faucet ✅"]),
+        "Grab your #hashcoin from Mining Hash on Base.",
+        `Learn more: ${pick(LEARN_LINKS)}`,
+        "Faucet: https://faucet.lookhook.info/",
+        `@HashCoinFarm ${tags}`,
+      ].join("\n");
+    }
     window.open("https://twitter.com/intent/tweet?text=" + encodeURIComponent(text), "_blank", "noopener,noreferrer");
   }
 
@@ -527,13 +580,13 @@ export default function Faucet({ client: clientProp }) {
               <ol>
                 <li>Connect your wallet.</li>
                 <li>
-                  Generate a tweet with your wallet address, <strong>@HashCoinFarm</strong> and <strong>#hashcoin</strong>{" "}
+                  Generate a tweet with your <strong>wallet address (required)</strong>, <strong>@HashCoinFarm</strong> and <strong>#hashcoin</strong>{" "}
                   <a className="link-inline" onClick={handleGenerateClick} href="#">generate</a>
                 </li>
                 <li>Publish it on X, then paste the tweet link below and verify.</li>
               </ol>
               <p className="hint">
-                1 wallet = 1 tweet. Eligible once - <strong>7 days</strong> of access, claim up to <strong>{reward != null ? formatAmount(reward) : "HASH"}</strong> daily.
+                1 wallet = 1 tweet. Your wallet address must be in the tweet (required). Eligible once - <strong>7 days</strong> of access, claim up to <strong>{reward != null ? formatAmount(reward) : "HASH"}</strong> daily.
               </p>
             </div>
           )}
@@ -575,7 +628,7 @@ export default function Faucet({ client: clientProp }) {
                 autoComplete="off"
               />
               <p className="tweet-limit-note">
-                Tweet must be public and contain your wallet address + @HashCoinFarm + #hashcoin.
+                Tweet must be public and must include your wallet address (required) + @HashCoinFarm + #hashcoin.
               </p>
               <div className="actions" style={{ marginTop: 12 }}>
                 <button className="btn primary" onClick={claimAccess} disabled={verifying || !tweetUrl.trim()}>
@@ -587,11 +640,11 @@ export default function Faucet({ client: clientProp }) {
 
           {thankYou && (
             <div className="thankyou-card">
-              <div className="thankyou-hand">??</div>
+              <div className="thankyou-hand">🤝</div>
               <div className="thankyou-title">You're in!</div>
               <div className="thankyou-text">{thankYou}</div>
               {verifiedTweet && (
-                <div className="thankyou-meta">Verified @{verifiedTweet.author} ? tweet #{verifiedTweet.id}</div>
+                <div className="thankyou-meta">Verified @{verifiedTweet.author} · tweet #{verifiedTweet.id}</div>
               )}
               <button className="btn secondary" onClick={shareAgain}>Share again (optional)</button>
             </div>

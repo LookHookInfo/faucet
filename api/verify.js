@@ -118,37 +118,60 @@ function verifyTweetContent({ text, userAddress, author }) {
 }
 
 async function reserveBindings({ tweetId, address, author }) {
-  // Atomic one-time reservations. We reserve in order and roll back on conflict.
+  // Simple & reliable: one wallet = one verified identity.
+  // If wallet was already verified, allow re-issuing signature (idempotent).
   const tweetKey = `tweet:${tweetId}`;
   const addrKey = `addr:${address.toLowerCase()}`;
   const authorKey = `author:${author}`;
+  const addr = address.toLowerCase();
 
-  const existingAddr = await kvGet(addrKey);
+  const [existingTweet, existingAddr, existingAuthor] = await Promise.all([
+    kvGet(tweetKey),
+    kvGet(addrKey),
+    kvGet(authorKey),
+  ]);
+
+  // Wallet already verified -> idempotent success (unblocks retries / redeploys).
   if (existingAddr) {
-    return { ok: false, error: "This wallet is already verified and linked to a tweet." };
+    return {
+      ok: true,
+      reused: true,
+      binding: {
+        tweetId: existingAddr.tweetId || tweetId,
+        author: existingAddr.author || author,
+      },
+    };
   }
-  const existingAuthor = await kvGet(authorKey);
-  if (existingAuthor) {
+
+  // New wallet: prevent tweet/author reuse.
+  if (existingAuthor && existingAuthor.address !== addr) {
     return { ok: false, error: "This X account is already linked to another wallet." };
   }
+  if (existingTweet && existingTweet.address !== addr) {
+    return { ok: false, error: "This tweet was already used by another wallet." };
+  }
 
-  const tweetSet = await kvSetNX(tweetKey, { address: address.toLowerCase(), author, usedAt: Date.now() });
+  // Reserve atomically; tolerate races by re-reading.
+  const tweetSet = await kvSetNX(tweetKey, { address: addr, author, usedAt: Date.now() });
   if (!tweetSet) {
-    return { ok: false, error: "This tweet was already used." };
+    const cur = await kvGet(tweetKey);
+    if (!(cur && cur.address === addr)) return { ok: false, error: "This tweet was already used." };
   }
 
   const addrSet = await kvSetNX(addrKey, { tweetId, author, linkedAt: Date.now() });
   if (!addrSet) {
-    // best-effort rollback not possible atomically in REST; but collision is extremely unlikely
-    return { ok: false, error: "This wallet is already verified." };
+    const cur = await kvGet(addrKey);
+    if (cur) return { ok: true, reused: true, binding: { tweetId: cur.tweetId || tweetId, author: cur.author || author } };
+    return { ok: false, error: "Could not reserve wallet verification. Please retry." };
   }
 
-  const authorSet = await kvSetNX(authorKey, { address: address.toLowerCase(), tweetId, linkedAt: Date.now() });
+  const authorSet = await kvSetNX(authorKey, { address: addr, tweetId, linkedAt: Date.now() });
   if (!authorSet) {
-    return { ok: false, error: "This X account is already linked to another wallet." };
+    const cur = await kvGet(authorKey);
+    if (!(cur && cur.address === addr)) return { ok: false, error: "This X account is already linked to another wallet." };
   }
 
-  return { ok: true };
+  return { ok: true, reused: false, binding: { tweetId, author } };
 }
 
 async function generateThankYou({ author, address }) {
@@ -266,13 +289,15 @@ async function handle(reqBody) {
   }
 
   const thankYou = await generateThankYou({ author, address: addr });
+  const bound = reserved.binding || { tweetId, author };
 
   return {
     status: 200,
     body: {
       eligible: true,
+      reused: Boolean(reserved.reused),
       ...signatureResult,
-      tweet: { id: tweetId, author, url: canonicalUrl },
+      tweet: { id: bound.tweetId, author: bound.author, url: `https://x.com/i/status/${bound.tweetId}` },
       thankYou,
       kv: kvMode(),
     },
